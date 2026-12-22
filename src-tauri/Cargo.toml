@@ -1,6 +1,6 @@
 [package]
 name = "adapt-webclient"
-version = "0.1.0"
+version = "0.1.1"
 description = "A Tauri App"
 authors = ["jay3332", "Cryptex"]
 license = "AGPL-3.0"

@@ -1,6 +1,6 @@
 {
   "productName": "Adapt",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "identifier": "chat.adapt",
   "build": {
     "beforeBuildCommand": "npm run build",
