@@ -1776,6 +1776,17 @@ export default function Chat(props: {
 
   return (
     <div class="flex flex-col justify-end w-full h-0 flex-grow relative">
+      <Show when={showScrollToBottom()}>
+        <div class="absolute inset-x-0 top-8 flex justify-center z-10 pointer-events-none">
+          <button
+            class="pointer-events-auto btn bg-accent hover:bg-accent/90 font-title text-white py-2 px-4 rounded-full gap-2"
+            onClick={scrollToBottom}
+          >
+            <Icon icon={ArrowDown} class="w-4 h-4 fill-white" />
+            {t('chat.jump_to_newer')}
+          </button>
+        </div>
+      </Show>
       <div
         ref={(el) => {
           messageAreaRef = el!;
@@ -1786,18 +1797,6 @@ export default function Chat(props: {
         onClick={ack}
         onFocus={ack}
       >
-        <Show when={showScrollToBottom()}>
-          <div class="fixed justify-self-center top-24 w-full flex justify-center z-10">
-            <button
-              class="btn bg-accent hover:bg-accent/90 font-title text-white py-2 px-4 rounded-full gap-2"
-              onClick={scrollToBottom}
-            >
-              <Icon icon={ArrowDown} class="w-4 h-4 fill-white" />
-              {t('chat.jump_to_newer')}
-            </button>
-          </div>
-        </Show>
-
         <div class="flex flex-col gap-y-4">
           <Show when={loading()}>
             <MessageLoadingSkeleton />
@@ -1809,7 +1808,7 @@ export default function Chat(props: {
                   // Transforms would make menus and tooltips appear behind the messages below
                   <div
                     ref={(el) => virtualList.itemRef(el, block.id)}
-                    class="absolute left-0 w-full pb-4"
+                    class="absolute left-0 w-full pt-4"
                     style={{ top: `${virtualList.startOf(block.id)}px` }}
                   >
                     <MessageGroupView
