@@ -1,5 +1,5 @@
 import type {Message} from "../types/message";
-import {Accessor, createSignal, Setter, type Signal} from "solid-js";
+import {Accessor, batch, createSignal, Setter, type Signal} from "solid-js";
 import {createStore, reconcile, type SetStoreFunction} from "solid-js/store";
 import {humanizeDate, isSameDay, snowflakes} from "../utils";
 import type Api from "./Api";
@@ -82,7 +82,8 @@ export default class MessageGrouper {
   private fetchLock = false
   private loading: Accessor<boolean>
   private setLoading: Setter<boolean>
-  nonced: Map<string, number>
+  private readonly pendingSignal: Signal<Message[]>
+  private sendQueue: Promise<unknown> = Promise.resolve()
   noMoreMessages: Accessor<boolean>
   private setNoMoreMessages: Setter<boolean>
   private oldestMessageId?: Accessor<bigint | undefined>
@@ -99,7 +100,7 @@ export default class MessageGrouper {
   ) {
     this.messagesSignal = createSignal([] as Message[]);
     [this.groupsValue, this.setGroupsValue] = createStore([] as MessageGroup[]);
-    this.nonced = new Map();
+    this.pendingSignal = createSignal([] as Message[]);
     this.messageIds = new Set();
     [this.noMoreMessages, this.setNoMoreMessages] = createSignal(false);
     [this.loading, this.setLoading] = createSignal(false);
@@ -280,6 +281,12 @@ export default class MessageGrouper {
    * Removes a message from the grouper.
    */
   removeMessage(id: bigint) {
+    if (this.pending.some(m => m.id === id)) {
+      this.messageIds.delete(id)
+      this.setPending(prev => prev.filter(m => m.id !== id))
+      this.flushPending()
+      return
+    }
     if (!this.messageIds.has(id)) return
     this.messageIds.delete(id)
     this.setMessages(prev => prev.filter(m => m.id !== id))
@@ -290,7 +297,7 @@ export default class MessageGrouper {
    * Retrieves the latest message that satisfies the given predicate within all messages cached by the grouper.
    */
   latestMessageWhere(predicate: (message: Message) => boolean): Message | undefined {
-    const messages = this.messages
+    const messages = [...this.messages, ...this.pending]
     for (let i = messages.length - 1; i >= 0; i--) {
       const message = messages[i]
       if (predicate(message)) return message
@@ -414,6 +421,18 @@ export default class MessageGrouper {
 
   get messages() {
     return this.messagesSignal[0]()
+  }
+
+  /**
+   * Messages sent from this client which come after all other messages, in the order they were sent. Messages stay here
+   * until all messages sent before them are acknowledged, so that they do not move around in the meantime.
+   */
+  get pending() {
+    return this.pendingSignal[0]()
+  }
+
+  private get setPending() {
+    return this.pendingSignal[1]
   }
 
   private get setMessages() {
@@ -553,10 +572,16 @@ export default class MessageGrouper {
   }
 
   editMessage(id: bigint, message: Message) {
+    if (this.pending.some(m => m.id === id)) {
+      this.setPending(prev => prev.map(m => m.id === id
+        ? { ...message, _localId: m._localId, _nonceState: m._nonceState }
+        : m))
+      return
+    }
     this.setMessages(prev => {
       const next = [...prev]
       const idx = next.findIndex(m => m.id === id)
-      if (idx >= 0) next[idx] = message
+      if (idx >= 0) next[idx] = { ...message, _localId: next[idx]._localId }
       return next
     })
     if (this.messageIds.has(id)) {
@@ -566,36 +591,82 @@ export default class MessageGrouper {
     this.recompute()
   }
 
-  private ackNonceWith(nonce: string, message: Message, f: (message: Message) => void) {
-    const idx = this.nonced.get(nonce)!
-    this.nonced.delete(nonce)
-    const oldId = this.messages[idx].id
+  /**
+   * Adds a message which is about to be sent. Its ID is used as the nonce.
+   */
+  pushPending(message: Message) {
+    this.setPending(prev => [...prev, { ...message, _localId: message.id, _nonceState: 'pending' }])
+  }
 
-    this.setMessages(prev => {
-      const next = [...prev]
-      Object.assign(next[idx], message)
-      f(next[idx])
-      return next
+  /**
+   * Runs the given function once all previous messages are sent, since messages sent at the same time may otherwise be
+   * received in a different order.
+   */
+  enqueueSend<T>(send: () => Promise<T>): Promise<T> {
+    const task = this.sendQueue.then(send)
+    this.sendQueue = task.catch(() => {})
+    return task
+  }
+
+  /**
+   * Returns whether the message with the given nonce is yet to be acknowledged.
+   */
+  isPending(nonce: string): boolean {
+    return this.pending.some(m => m._nonceState === 'pending' && m._localId?.toString() === nonce)
+  }
+
+  private resolvePending(nonce: string, f: (message: Message) => Message | null) {
+    if (!this.isPending(nonce)) return
+    batch(() => {
+      this.setPending(prev => prev.flatMap(m => m._localId?.toString() === nonce ? f(m) ?? [] : m))
+      this.flushPending()
     })
-    this.messageIds.delete(oldId)
-    this.messageIds.add(message.id)
-    this.recompute()
+  }
+
+  private flushPending() {
+    const pending = this.pending
+    const end = pending.findIndex(m => m._nonceState === 'pending')
+    const resolved = end === -1 ? pending : pending.slice(0, end)
+    if (resolved.length === 0) return
+
+    batch(() => {
+      this.setPending(pending.slice(resolved.length))
+      for (const message of resolved) {
+        this.messageIds.delete(message.id)
+        // Messages which failed to send still have an ID based on the local clock, which might be behind
+        const last = this.messages[this.messages.length - 1]
+        this.pushMessage(message._nonceState === 'error' && last && message.id <= last.id
+          ? { ...message, id: last.id + BigInt(1) }
+          : message)
+      }
+    })
   }
 
   /**
    * Acks the nonce of a message.
    */
   ackNonce(nonce: string, message: Message) {
-    this.ackNonceWith(nonce, message, m => m._nonceState = 'success')
+    this.resolvePending(nonce, pending => {
+      // The message might have already been fetched from the message history
+      if (this.messageIds.has(message.id)) return null
+      this.messageIds.add(message.id)
+      return {
+        ...pending,
+        ...message,
+        attachments: message.attachments.map((attachment, i) => ({
+          ...attachment,
+          // Keep showing the local preview
+          _imageOverride: pending.attachments[i]?._imageOverride,
+        })),
+        _nonceState: 'success',
+      }
+    })
   }
 
   /**
    * Acks the nonce of a message with an error.
    */
-  ackNonceError(nonce: string, message: Message, error: string) {
-    this.ackNonceWith(nonce, message, m => {
-      m._nonceState = 'error'
-      m._nonceError = error
-    })
+  ackNonceError(nonce: string, error: string) {
+    this.resolvePending(nonce, pending => ({ ...pending, _nonceState: 'error', _nonceError: error }))
   }
 }

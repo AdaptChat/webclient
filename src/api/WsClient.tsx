@@ -33,6 +33,7 @@ import {
   WsEvent
 } from "../types/ws";
 import {User} from "../types/user";
+import {isTauri} from "@tauri-apps/api/core";
 import {toast} from "solid-toast";
 import msgpack from "tiny-msgpack";
 
@@ -132,12 +133,8 @@ export const WsEventHandlers: Record<string, WsEventHandler> = {
     let grouper = cache.messages.get(data.message.channel_id)
     if (!grouper) return
 
-    if (data.nonce)
-      try {
-        if (grouper.nonced.has(data.nonce)) {
-          return grouper.ackNonce(data.nonce, data.message)
-        }
-      } catch (ignored) {}
+    if (data.nonce && grouper.isPending(data.nonce))
+      return grouper.ackNonce(data.nonce, data.message)
 
     grouper.pushMessage(data.message)
   },
@@ -308,7 +305,7 @@ export default class WsClient {
     this.send({
       op: 'identify',
       token: this.api.token,
-      device: '__TAURI__' in window ? 'desktop' : 'web',
+      device: isTauri() ? 'desktop' : 'web',
     })
   }
 

@@ -1,5 +1,6 @@
 import {
   Accessor,
+  batch,
   createEffect,
   createMemo,
   createSignal,
@@ -50,7 +51,7 @@ import Reference from "../icons/svg/Reference";
 import Trash from "../icons/svg/Trash";
 import Xmark from "../icons/svg/Xmark";
 import { A, useParams } from "@solidjs/router";
-import { createVirtualizer } from "@tanstack/solid-virtual";
+import createVirtualList from "../../hooks/createVirtualList";
 import { ReactiveSet } from "@solid-primitives/set";
 import type { DmChannel, GuildChannel } from "../../types/channel";
 import { RoleFlags, UserFlags } from "../../api/Bitflags";
@@ -574,8 +575,21 @@ function MessageSecondary(props: MessageRowProps) {
 
 type RenderBlock =
   | { type: "header"; id: "header" }
+  | { type: "skeleton"; id: "loading-older" | "loading-newer" }
   | { type: "divider"; id: string; content: string }
   | { type: "group"; id: string; messageIds: bigint[] };
+
+/** The ID used to identify a message in the UI, which does not change when a pending message is sent. */
+const messageKey = (message: Message) => message._localId ?? message.id;
+
+function estimateBlockSize(block: RenderBlock): number {
+  switch (block.type) {
+    case "header": return 104;
+    case "divider": return 16;
+    case "skeleton": return 200;
+    case "group": return 36 + 22 * block.messageIds.length;
+  }
+}
 
 type MessageGroupViewProps = {
   block: RenderBlock;
@@ -599,6 +613,8 @@ function MessageGroupView(props: MessageGroupViewProps) {
       </div>
     );
   }
+
+  if (props.block.type === "skeleton") return <MessageLoadingSkeleton count={3} />;
 
   if (props.block.type === "divider") {
     return (
@@ -744,6 +760,7 @@ export default function Chat(props: {
 
   let jumpHighlightTimeout: number | undefined;
   let scrollRaf: number | undefined;
+  let fetchRetryTimeout: number | undefined;
   let lastFetchStartedAt = 0;
   let lastHistoryRequestAt = 0;
   let lastAtTop = false;
@@ -754,6 +771,7 @@ export default function Chat(props: {
   const channelMessages = createMemo(() => api.cache!.useChannelMessages(props.channelId));
   const grouper = createMemo(() => channelMessages().grouper);
   const messages = createMemo(() => grouper().messages);
+  const pendingMessages = createMemo(() => grouper().pending);
 
   const updateSendable = () =>
     setSendable(!!messageInputRef?.innerText?.trim() || uploadedAttachments().length > 0);
@@ -793,6 +811,7 @@ export default function Chat(props: {
   onCleanup(() => {
     if (jumpHighlightTimeout) window.clearTimeout(jumpHighlightTimeout);
     if (scrollRaf) cancelAnimationFrame(scrollRaf);
+    clearTimeout(fetchRetryTimeout);
   });
 
   const isNearBottom = () => {
@@ -805,14 +824,19 @@ export default function Chat(props: {
   const setWindowByIndices = (start: number, end: number) => {
     const list = messages();
     if (list.length === 0) {
-      setWindowStartId(null);
-      setWindowEndId(null);
+      batch(() => {
+        setWindowStartId(null);
+        setWindowEndId(null);
+      });
       return;
     }
     const clampedStart = Math.max(0, Math.min(start, list.length - 1));
     const clampedEnd = Math.max(clampedStart + 1, Math.min(end, list.length));
-    setWindowStartId(list[clampedStart].id);
-    setWindowEndId(list[clampedEnd - 1].id);
+    batch(() => {
+      setWindowStartId(list[clampedStart].id);
+      // No end means that the window includes new messages as they arrive
+      setWindowEndId(clampedEnd === list.length && reachedNewest() ? null : list[clampedEnd - 1].id);
+    });
     queueMicrotask(() => updateScrollIndicators());
   };
 
@@ -835,21 +859,6 @@ export default function Chat(props: {
     }
     setWindowByIndices(start, end);
     return true;
-  };
-
-  const preserveScrollPosition = (update: () => void) => {
-    if (!messageAreaRef) {
-      update();
-      return;
-    }
-    const previousScrollHeight = messageAreaRef.scrollHeight;
-    const previousScrollTop = messageAreaRef.scrollTop;
-    update();
-    queueMicrotask(() => {
-      if (!messageAreaRef) return;
-      const nextScrollHeight = messageAreaRef.scrollHeight;
-      messageAreaRef.scrollTop = previousScrollTop + (nextScrollHeight - previousScrollHeight);
-    });
   };
 
   const fetchHistory = async (
@@ -898,9 +907,20 @@ export default function Chat(props: {
     }
   };
 
+  /** Loads more messages if an edge was reached at a time where that was not possible. */
+  const recheckScroll = () => {
+    lastAtTop = false;
+    lastAtBottom = false;
+    handleScroll();
+  };
+
   const canStartFetch = (force: boolean = false) => {
     const now = Date.now();
-    if (!force && now - lastFetchStartedAt < FETCH_COOLDOWN_MS) return false;
+    if (!force && now - lastFetchStartedAt < FETCH_COOLDOWN_MS) {
+      clearTimeout(fetchRetryTimeout);
+      fetchRetryTimeout = window.setTimeout(recheckScroll, lastFetchStartedAt + FETCH_COOLDOWN_MS - now);
+      return false;
+    }
     lastFetchStartedAt = now;
     return true;
   };
@@ -933,8 +953,8 @@ export default function Chat(props: {
     const nextLength = messages().length;
     const added = nextLength - prevLength;
 
-    if (added > 0) setWindowToLatest();
     setReachedNewest(true);
+    if (added > 0) setWindowToLatest();
     if (result.length < MESSAGE_FETCH_LIMIT) setReachedOldest(true);
     setLoading(false);
     setFetchingLatest(false);
@@ -969,16 +989,14 @@ export default function Chat(props: {
     if (result.length < MESSAGE_FETCH_LIMIT) setReachedOldest(true);
 
     if (added > 0) {
-      const boundaryRange = resolveWindowIndices(nextList, windowStartId(), windowEndId());
+      const boundaryRange = windowRange();
       const start = Math.max(0, boundaryRange.start - added);
       const end = boundaryRange.end;
-      preserveScrollPosition(() => {
-        const targetEnd = Math.min(start + MAX_RENDERED_MESSAGES, nextList.length, end);
-        setWindowByIndices(start, targetEnd);
-      });
+      setWindowByIndices(start, Math.min(start + MAX_RENDERED_MESSAGES, nextList.length, end));
     }
 
     setFetchingOlder(false);
+    recheckScroll();
   };
 
   const fetchNewer = async () => {
@@ -1010,20 +1028,15 @@ export default function Chat(props: {
     if (result.length < MESSAGE_FETCH_LIMIT) setReachedNewest(true);
 
     if (added > 0) {
-      const boundaryRange = resolveWindowIndices(nextList, windowStartId(), windowEndId());
+      const boundaryRange = windowRange();
       const end = Math.min(boundaryRange.end + added, nextList.length);
       let start = boundaryRange.start;
       if (end - start > MAX_RENDERED_MESSAGES) start = end - MAX_RENDERED_MESSAGES;
-      if (isNearBottom()) {
-        setWindowByIndices(start, end);
-      } else {
-        preserveScrollPosition(() => {
-          setWindowByIndices(start, end);
-        });
-      }
+      setWindowByIndices(start, end);
     }
 
     setFetchingNewer(false);
+    recheckScroll();
   };
 
   const fetchAround = async (targetId: bigint) => {
@@ -1057,24 +1070,25 @@ export default function Chat(props: {
     }, JUMP_HIGHLIGHT_MS);
   };
 
-  const findBlockIndex = (blocks: RenderBlock[], targetId: bigint) => {
-    for (let i = 0; i < blocks.length; i++) {
-      const block = blocks[i];
-      if (block.type !== "group") continue;
-      if (block.messageIds.includes(targetId)) return i;
-    }
-    return -1;
-  };
+  const scrollToMessage = async (targetId: bigint) => {
+    const message = messages().find((message) => message.id === targetId);
+    if (!message) return;
+    const key = messageKey(message);
+    const block = renderBlocks().find((block) => block.type === "group" && block.messageIds.includes(key));
+    if (!block) return;
 
-  const scrollToMessage = async (targetId: bigint, blocks: RenderBlock[]) => {
-    if (!messageAreaRef) return;
-    const blockIndex = findBlockIndex(blocks, targetId);
-    if (blockIndex >= 0) {
-      rowVirtualizer.scrollToIndex(blockIndex, { align: "center" });
+    const find = () => messageAreaRef?.querySelector(`[data-message-id="${targetId}"]`);
+    if (!find()) virtualList.scrollToItem(block.id);
+    // Messages which were just rendered are measured in the first frame, which may cause more messages to be rendered
+    for (let i = 0; i < 2; i++) {
+      const target = find();
+      if (target && messageAreaRef) {
+        const { top, height } = target.getBoundingClientRect();
+        const area = messageAreaRef.getBoundingClientRect();
+        virtualList.scrollBy(top + height / 2 - (area.top + area.height / 2));
+      }
       await new Promise(requestAnimationFrame);
     }
-    const target = messageAreaRef.querySelector(`[data-message-id="${targetId}"]`);
-    if (target) target.scrollIntoView({ behavior: "smooth", block: "center" });
   };
 
   const handleJump = async (targetId: bigint) => {
@@ -1088,42 +1102,33 @@ export default function Chat(props: {
     if (!setWindowAround(targetId)) return;
 
     await new Promise(requestAnimationFrame);
-    await scrollToMessage(targetId, renderBlocks());
+    await scrollToMessage(targetId);
     jumpHighlight(targetId);
     setLastJumpedId(targetId);
   };
 
   const maybeShiftOlderWindow = () => {
     const list = messages();
-    const range = resolveWindowIndices(list, windowStartId(), windowEndId());
+    const range = windowRange();
     if (range.start <= 0) return false;
 
     const shift = Math.min(MESSAGE_FETCH_LIMIT, range.start);
     const start = range.start - shift;
     const end = range.end;
-    preserveScrollPosition(() => {
-      const targetEnd = Math.min(start + MAX_RENDERED_MESSAGES, list.length, end);
-      setWindowByIndices(start, targetEnd);
-    });
+    setWindowByIndices(start, Math.min(start + MAX_RENDERED_MESSAGES, list.length, end));
     return true;
   };
 
   const maybeShiftNewerWindow = () => {
     const list = messages();
-    const range = resolveWindowIndices(list, windowStartId(), windowEndId());
+    const range = windowRange();
     if (range.end >= list.length) return false;
 
     const shift = Math.min(MESSAGE_FETCH_LIMIT, list.length - range.end);
     let end = range.end + shift;
     let start = range.start;
     if (end - start > MAX_RENDERED_MESSAGES) start = end - MAX_RENDERED_MESSAGES;
-    if (isNearBottom()) {
-      setWindowByIndices(start, end);
-    } else {
-      preserveScrollPosition(() => {
-        setWindowByIndices(start, end);
-      });
-    }
+    setWindowByIndices(start, end);
     return true;
   };
 
@@ -1150,12 +1155,7 @@ export default function Chat(props: {
     }
 
     const list = messages();
-    const rendered = renderedMessages();
-    const atNewest =
-      reachedNewest() &&
-      list.length > 0 &&
-      rendered.length > 0 &&
-      rendered[rendered.length - 1].id === list[list.length - 1].id;
+    const atNewest = reachedNewest() && windowRange().end === list.length;
 
     distanceFromBottom ??=
       messageAreaRef.scrollHeight - messageAreaRef.clientHeight - messageAreaRef.scrollTop;
@@ -1175,14 +1175,10 @@ export default function Chat(props: {
 
     if (!previousNewest || newestId === previousNewest) return;
     if (scrollAnchor() !== "newest") return;
-    if (windowEndId() !== previousNewest) return;
+    if (windowEndId() !== null) return;
 
     setWindowToLatest();
-    if (isNearBottom()) {
-      queueMicrotask(() => {
-        messageAreaRef?.scrollTo({ top: messageAreaRef.scrollHeight });
-      });
-    }
+    if (isNearBottom()) queueMicrotask(() => virtualList.scrollToEnd());
   });
 
   const ack = async () => {
@@ -1269,18 +1265,19 @@ export default function Chat(props: {
     } as Message;
 
     const nonce = mockMessage.id.toString();
-    const idx = grouper().pushMessage(mockMessage);
-    grouper().nonced.set(nonce, idx);
+    // The user may switch to another channel before the message is sent
+    const target = grouper();
+    target.pushPending(mockMessage);
     if (loading()) setLoading(false);
-    if (scrollAnchor() === "newest" || windowStartId() == null || windowEndId() == null) {
+    if (scrollAnchor() === "newest" || windowStartId() == null) {
       setWindowToLatest();
     }
-    messageAreaRef?.scrollTo(0, messageAreaRef.scrollHeight);
+    virtualList.scrollToEnd();
 
     try {
       const json = { content, nonce, references: refs };
 
-      let options;
+      let options: Parameters<typeof api.request>[2];
       if (attachments.length > 0) {
         const formData = new FormData();
         formData.append("json", stringifyJSON(json));
@@ -1292,13 +1289,18 @@ export default function Chat(props: {
         options = { json };
       }
 
-      const response = await api.request("POST", `/channels/${props.channelId}/messages`, options);
+      const response = await target.enqueueSend(() =>
+        api.request<Message>("POST", `/channels/${mockMessage.channel_id}/messages`, options)
+      );
       void typingKeepAlive().stop();
       if (!response.ok) {
-        grouper().ackNonceError(nonce, mockMessage, response.errorJsonOrThrow().message);
+        target.ackNonceError(nonce, response.errorJsonOrThrow().message);
+      } else {
+        // Usually the message is received through the gateway as well, but it might currently be disconnected
+        target.ackNonce(nonce, response.jsonOrThrow());
       }
     } catch (error: any) {
-      grouper().ackNonceError(nonce, mockMessage, error);
+      target.ackNonceError(nonce, String(error?.message ?? error));
       throw error;
     }
   };
@@ -1564,25 +1566,28 @@ export default function Chat(props: {
     return false;
   };
 
-  const windowRange = createMemo(() =>
-    windowStartId() == null || windowEndId() == null
-      ? { start: 0, end: 0 }
-      : resolveWindowIndices(messages(), windowStartId(), windowEndId())
-  );
+  const windowRange = createMemo(() => {
+    const list = messages();
+    return windowStartId() == null && windowEndId() == null
+      ? { start: Math.max(0, list.length - MAX_RENDERED_MESSAGES), end: list.length }
+      : resolveWindowIndices(list, windowStartId(), windowEndId());
+  });
 
   const renderedMessages = createMemo(() => {
-    const range = windowRange();
-    return messages().slice(range.start, range.end);
+    const { start, end } = windowRange();
+    const list = messages();
+    const slice = list.slice(start, end);
+    return end === list.length ? [...slice, ...pendingMessages()] : slice;
   });
   const messageById = createMemo(() => {
     const map = new Map<bigint, Message>();
-    for (const message of messages()) map.set(message.id, message);
+    for (const message of [...messages(), ...pendingMessages()]) map.set(messageKey(message), message);
     return map;
   });
   const resolveMessageById = (id: bigint) => messageById().get(id);
 
   const showStartHeader = createMemo(() => reachedOldest() && !loading());
-  const isEmpty = createMemo(() => !loading() && messages().length === 0);
+  const isEmpty = createMemo(() => !loading() && messages().length === 0 && pendingMessages().length === 0);
 
   const [renderBlocksStore, setRenderBlocksStore] = createStore<RenderBlock[]>([]);
   const renderBlocks = () => renderBlocksStore;
@@ -1594,6 +1599,7 @@ export default function Chat(props: {
     }
     const blocks: RenderBlock[] = [];
     if (showStartHeader()) blocks.push({ type: "header", id: "header" });
+    if (fetchingOlder()) blocks.push({ type: "skeleton", id: "loading-older" });
 
     const slice = renderedMessages();
     if (slice.length === 0) {
@@ -1605,7 +1611,7 @@ export default function Chat(props: {
     for (const message of slice) {
       const timestamp = snowflakes.timestamp(message.id);
       if (!lastMessage) {
-        blocks.push({ type: "group", id: message.id.toString(), messageIds: [message.id] });
+        blocks.push({ type: "group", id: messageKey(message).toString(), messageIds: [messageKey(message)] });
         lastMessage = message;
         continue;
       }
@@ -1619,28 +1625,34 @@ export default function Chat(props: {
       const isReply = !!message.references?.length;
 
       if (newDay) {
-        blocks.push({ type: "divider", id: `divider-${message.id}`, content: humanizeDate(timestamp) });
+        blocks.push({ type: "divider", id: `divider-${messageKey(message)}`, content: humanizeDate(timestamp) });
       }
 
       if (!sameAuthor || !withinWindow || newDay || isReply) {
-        blocks.push({ type: "group", id: message.id.toString(), messageIds: [message.id] });
+        blocks.push({ type: "group", id: messageKey(message).toString(), messageIds: [messageKey(message)] });
       } else {
         const lastBlock = blocks[blocks.length - 1];
-        if (lastBlock.type === "group") lastBlock.messageIds.push(message.id);
+        if (lastBlock.type === "group") lastBlock.messageIds.push(messageKey(message));
       }
 
       lastMessage = message;
     }
+    if (fetchingNewer()) blocks.push({ type: "skeleton", id: "loading-newer" });
 
     setRenderBlocksStore(reconcile(blocks, { key: "id" }));
   });
 
-  const rowVirtualizer = createVirtualizer<HTMLDivElement, HTMLDivElement>({
-    count: (() => renderBlocks().length) as unknown as number,
-    getScrollElement: () => messageAreaRef!,
-    estimateSize: () => 84,
-    overscan: 12,
-  } as any);
+  const virtualList = createVirtualList<RenderBlock>({
+    items: renderBlocks,
+    estimateSize: estimateBlockSize,
+    isPlaceholder: (block) => block.type === "skeleton",
+    stickToEnd: () => reachedNewest() && windowRange().end === messages().length,
+    // Do not discard unsaved edits
+    keepRendered: (block) => editing.size > 0 && block.type === "group" && block.messageIds.some((key) => {
+      const message = resolveMessageById(key);
+      return !!message && editing.has(message.id);
+    }),
+  });
 
   createEffect(() => {
     const channelId = props.channelId;
@@ -1696,18 +1708,14 @@ export default function Chat(props: {
       }
 
       if (list.length > 0) {
-        untrack(() => setWindowToLatest());
         setReachedNewest(true);
+        untrack(() => setWindowToLatest());
         setLoading(false);
-        queueMicrotask(() => {
-          if (messageAreaRef) messageAreaRef.scrollTo({ top: messageAreaRef.scrollHeight });
-        });
+        virtualList.scrollToEnd();
       } else {
         await fetchLatest();
         if (props.channelId !== channelId) return;
-        queueMicrotask(() => {
-          if (messageAreaRef) messageAreaRef.scrollTo({ top: messageAreaRef.scrollHeight });
-        });
+        virtualList.scrollToEnd();
       }
     })();
   });
@@ -1763,9 +1771,7 @@ export default function Chat(props: {
     } else {
       setWindowToLatest();
     }
-    queueMicrotask(() => {
-      messageAreaRef?.scrollTo({ top: messageAreaRef.scrollHeight, behavior: "smooth" });
-    });
+    virtualList.scrollToEnd();
   };
 
   return (
@@ -1773,12 +1779,9 @@ export default function Chat(props: {
       <div
         ref={(el) => {
           messageAreaRef = el!;
-          rowVirtualizer.setOptions({
-            ...rowVirtualizer.options,
-            getScrollElement: () => messageAreaRef!,
-          });
+          virtualList.scrollerRef(el);
         }}
-        class="overflow-auto pb-5 relative"
+        class="overflow-auto pb-5 relative [overflow-anchor:none]"
         onScroll={handleScroll}
         onClick={ack}
         onFocus={ack}
@@ -1800,77 +1803,31 @@ export default function Chat(props: {
             <MessageLoadingSkeleton />
           </Show>
           <Show when={!loading()}>
-            <Show when={fetchingOlder()}>
-              <MessageLoadingSkeleton count={3} />
-            </Show>
-            <Show when={renderBlocks().length > 0}>
-              <Show
-                when={rowVirtualizer.getVirtualItems().length > 0}
-                fallback={
-                  <div class="flex flex-col gap-y-4">
-                    <For each={renderBlocks()}>
-                      {(block) => (
-                        <MessageGroupView
-                          block={block}
-                          guildId={props.guildId}
-                          grouper={grouper()}
-                          editing={editing}
-                          title={props.title}
-                          startMessage={props.startMessage}
-                          messageById={resolveMessageById}
-                          isMentioned={isMessageMentioned}
-                          isJumpHighlight={(id) => jumpHighlightId() === id}
-                          onReply={addReply}
-                        />
-                      )}
-                    </For>
+            <div class="relative w-full" style={{ height: `${virtualList.totalSize()}px` }}>
+              <For each={virtualList.visible()}>
+                {(block) => (
+                  // Transforms would make menus and tooltips appear behind the messages below
+                  <div
+                    ref={(el) => virtualList.itemRef(el, block.id)}
+                    class="absolute left-0 w-full pb-4"
+                    style={{ top: `${virtualList.startOf(block.id)}px` }}
+                  >
+                    <MessageGroupView
+                      block={block}
+                      guildId={props.guildId}
+                      grouper={grouper()}
+                      editing={editing}
+                      title={props.title}
+                      startMessage={props.startMessage}
+                      messageById={resolveMessageById}
+                      isMentioned={isMessageMentioned}
+                      isJumpHighlight={(id) => jumpHighlightId() === id}
+                      onReply={addReply}
+                    />
                   </div>
-                }
-              >
-                <div
-                  class="relative w-full"
-                  style={{ height: `${rowVirtualizer.getTotalSize()}px` }}
-                >
-                  <For each={rowVirtualizer.getVirtualItems()}>
-                    {(virtualRow) => {
-                      const index = virtualRow.index;
-                      const block = () => renderBlocks()[index];
-                      return (
-                        <div
-                          ref={(el) => rowVirtualizer.measureElement(el)}
-                          data-index={index}
-                          style={{
-                            position: "absolute",
-                            top: 0,
-                            left: 0,
-                            width: "100%",
-                            transform: `translateY(${virtualRow.start}px)`,
-                          }}
-                        >
-                          <div class="pb-4">
-                            <MessageGroupView
-                              block={block()}
-                              guildId={props.guildId}
-                              grouper={grouper()}
-                              editing={editing}
-                              title={props.title}
-                              startMessage={props.startMessage}
-                              messageById={resolveMessageById}
-                              isMentioned={isMessageMentioned}
-                              isJumpHighlight={(id) => jumpHighlightId() === id}
-                              onReply={addReply}
-                            />
-                          </div>
-                        </div>
-                      );
-                    }}
-                  </For>
-                </div>
-              </Show>
-            </Show>
-            <Show when={fetchingNewer()}>
-              <MessageLoadingSkeleton count={3} />
-            </Show>
+                )}
+              </For>
+            </div>
           </Show>
         </div>
       </div>

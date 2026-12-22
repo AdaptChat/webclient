@@ -122,6 +122,8 @@ export type Message = MessageInfo & {
 
   _nonceState?: 'pending' | 'success' | 'error';
   _nonceError?: string;
+  /** The temporary ID of a message sent from this client, which keeps identifying it in the UI once it is sent. */
+  _localId?: bigint;
 }
 
 /**
