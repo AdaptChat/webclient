@@ -520,6 +520,12 @@
     "weekday_at": "{{weekday}} at {{time}}",
     "date_at": "{{date}} at {{time}}"
   },
+  "updater": {
+    "available": "Adapt {{version}} is available. Would you like to update now?",
+    "installing": "Installing update...",
+    "installed": "Update installed, restarting...",
+    "failed": "Failed to install update"
+  },
   "generic": {
     "remove": "Remove",
     "save": "Save",

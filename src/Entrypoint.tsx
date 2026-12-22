@@ -12,6 +12,7 @@ import Api, { getApi, setApi } from "./api/Api";
 import WsClient from "./api/WsClient";
 import useContextMenu from "./hooks/useContextMenu";
 import {Toaster} from "solid-toast";
+import {checkForUpdates} from "./api/updater";
 
 import 'tippy.js/dist/tippy.css';
 import 'tippy.js/animations/shift-away.css';
@@ -100,6 +101,8 @@ const Entrypoint: Component = () => {
     if (token != null) {
       setApi(new Api(token))
     }
+
+    checkForUpdates().catch(console.error)
   })
 
   onCleanup(() => {
