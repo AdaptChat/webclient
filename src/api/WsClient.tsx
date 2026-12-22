@@ -43,11 +43,18 @@ export const WS_CONNECT_URI: string = import.meta.env.DEV
   ? 'ws://localhost:8076?format=msgpack'
   : 'wss://harmony.adapt.chat?format=msgpack'
 
+/**
+ * How long to wait for harmony to greet us before giving up on a connection attempt, in milliseconds. Browsers take much
+ * longer to do so, for example 20 seconds in Firefox.
+ */
+const CONNECT_TIMEOUT = 10_000
+
 type WsEventHandler = (ws: WsClient, data: any) => any
 type WsEventListener = (data: any, remove: () => void) => any
 
 export const WsEventHandlers: Record<string, WsEventHandler> = {
   hello(ws) {
+    ws.clearConnectTimeout()
     ws.sendIdentify()
     console.info('[WS] Connected to harmony')
   },
@@ -224,6 +231,8 @@ export default class WsClient {
   private connection?: WebSocket
   private listeners: Map<string, WsEventListener[]>
   private pingInterval?: number
+  private connectTimeout?: number
+  private reconnectTimeout?: number
   private shouldKeepAlive: boolean
   private backoff: Backoff = new Backoff(1_000, 120_000)
 
@@ -234,22 +243,40 @@ export default class WsClient {
 
   initConnection() {
     this.shouldKeepAlive = true
-    this.readyPromiseResolver = undefined
-    this.clearPingInterval()
+    this.clearTimers()
 
     const connection = new WebSocket(WS_CONNECT_URI)
     connection.onmessage = this.processMessage.bind(this)
     connection.onclose = () => {
+      // Ignore connections which have already been replaced
+      if (this.connection !== connection) return
+
+      this.clearTimers()
       if (this.shouldKeepAlive) this.reconnectWithBackoff()
     }
+
+    this.connectTimeout = setTimeout(() => {
+      console.debug('[WS] Timed out connecting to harmony')
+      connection.close()
+    }, CONNECT_TIMEOUT) as unknown as number
 
     this.pingInterval = setInterval(this.sendPing.bind(this), 15000) as unknown as number
     this.connection = connection
   }
 
+  /**
+   * Connects to harmony. The returned promise resolves on the first ready event, regardless of how many connection
+   * attempts it takes to receive it.
+   */
   async connect() {
+    const ready = new Promise((resolve) => this.readyPromiseResolver = resolve)
     this.initConnection()
-    await new Promise((resolve) => this.readyPromiseResolver = resolve)
+    await ready
+  }
+
+  private send(payload: any) {
+    if (this.connection?.readyState === WebSocket.OPEN)
+      this.connection.send(msgpack.encode(payload))
   }
 
   async forceReady() {
@@ -278,15 +305,15 @@ export default class WsClient {
   sendIdentify() {
     console.debug('[WS] Sending identify to harmony')
 
-    this.connection?.send(msgpack.encode({
+    this.send({
       op: 'identify',
       token: this.api.token,
       device: '__TAURI__' in window ? 'desktop' : 'web',
-    }))
+    })
   }
 
   private sendPing() {
-    this.connection?.send(msgpack.encode({ op: 'ping' }))
+    this.send({ op: 'ping' })
   }
 
   private async processMessage(message: MessageEvent) {
@@ -319,20 +346,30 @@ export default class WsClient {
     this.listeners.set(json.event, listeners.filter((_, index) => !sweep.has(index)))
   }
 
-  private clearPingInterval() {
+  clearConnectTimeout() {
+    clearTimeout(this.connectTimeout)
+    this.connectTimeout = undefined
+  }
+
+  private clearTimers() {
+    this.clearConnectTimeout()
     clearInterval(this.pingInterval)
     this.pingInterval = undefined
+    clearTimeout(this.reconnectTimeout)
+    this.reconnectTimeout = undefined
   }
 
   private resetConnection() {
-    this.connection?.close()
+    const connection = this.connection
     this.connection = undefined
-    this.clearPingInterval()
+    connection?.close()
+    this.clearTimers()
   }
 
-  async reconnect() {
+  reconnect() {
     this.resetConnection()
-    await this.connect()
+    // This must not replace the promise returned by `connect`, as it might still be awaited
+    this.initConnection()
   }
 
   loadPersistedPresence() {
@@ -348,10 +385,10 @@ export default class WsClient {
       ...this.api.cache?.presences.get(this.api.cache?.clientId!)!,
       ...presence,
     })
-    this.connection?.send(msgpack.encode({
+    this.send({
       op: 'update_presence',
       ...presence,
-    }))
+    })
     // TODO: presence should persist via the backend
     localStorage.setItem('presence', JSON.stringify(presence))
   }
@@ -364,7 +401,7 @@ export default class WsClient {
   requestGuilds(guildIds: bigint[], nonce?: string): Promise<void> {
     const resolvedNonce = nonce ?? Math.random().toString(36).slice(2)
     const payload: RequestGuildsPayload = { guild_ids: guildIds, nonce: resolvedNonce }
-    this.connection?.send(msgpack.encode({ op: 'request_guilds', ...payload }))
+    this.send({ op: 'request_guilds', ...payload })
 
     // Mark guilds as loading
     const cache = this.api.cache
@@ -474,7 +511,7 @@ export default class WsClient {
   reconnectWithBackoff() {
     const delay = this.backoff.delay()
     console.debug(`[WS] Connection closed, attempting reconnect in ${delay / 1000} seconds`)
-    setTimeout(this.reconnect.bind(this), delay)
+    this.reconnectTimeout = setTimeout(this.reconnect.bind(this), delay) as unknown as number
   }
 
   resetBackoff() {
