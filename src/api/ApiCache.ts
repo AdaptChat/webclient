@@ -66,6 +66,7 @@ export default class ApiCache {
   customEmojis: ReactiveMap<bigint, CustomEmoji>
   guildLoadingStates: ReactiveMap<bigint, boolean>
   pendingUnacked: Map<bigint, { last_message_id: bigint | null, mentions: bigint[] }>
+  messageDrafts: Map<bigint, string>
 
   constructor(private readonly api: Api) {
     this.clientUserReactor = null as any // lazy
@@ -92,6 +93,7 @@ export default class ApiCache {
     this.customEmojis = new ReactiveMap()
     this.guildLoadingStates = new ReactiveMap()
     this.pendingUnacked = new Map()
+    this.messageDrafts = new Map()
   }
 
   static fromReadyEvent(api: Api, ready: ReadyEvent): ApiCache {

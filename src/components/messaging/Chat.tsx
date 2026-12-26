@@ -776,6 +776,13 @@ export default function Chat(props: {
   const updateSendable = () =>
     setSendable(!!messageInputRef?.innerText?.trim() || uploadedAttachments().length > 0);
 
+  const saveDraft = (channelId: bigint) => {
+    if (!api.cache || !messageInputRef) return;
+    const draft = messageInputRef.innerText;
+    if (draft) api.cache.messageDrafts.set(channelId, draft);
+    else api.cache.messageDrafts.delete(channelId);
+  };
+
   const addReply = (message: Message) => {
     setReplyingTo((prev) =>
       prev.some(({ message: m }) => m.id === message.id)
@@ -809,6 +816,7 @@ export default function Chat(props: {
   const editing = new ReactiveSet<bigint>();
 
   onCleanup(() => {
+    if (previousChannelId != null && messageInputRef?.isConnected) saveDraft(previousChannelId);
     if (jumpHighlightTimeout) window.clearTimeout(jumpHighlightTimeout);
     if (scrollRaf) cancelAnimationFrame(scrollRaf);
     clearTimeout(fetchRetryTimeout);
@@ -1240,6 +1248,7 @@ export default function Chat(props: {
     messageInputRef.focus();
     document.execCommand("selectAll", false);
     document.execCommand("insertHTML", false, "");
+    api.cache?.messageDrafts.delete(props.channelId);
 
     const refs = references.map(({ message: ref, mentionAuthor }) => ({
       channel_id: ref.channel_id,
@@ -1477,6 +1486,7 @@ export default function Chat(props: {
       const before = text.slice(0, wordIndex) + repl;
       const after = text.slice(wordIndex + value.length + 1);
       messageInputRef.innerText = before + after;
+      saveDraft(props.channelId);
 
       messageInputRef.focus();
       setSelectionRange(messageInputRef, before.length);
@@ -1530,6 +1540,7 @@ export default function Chat(props: {
 
       messageInputRef.focus();
       updateSendable();
+      saveDraft(props.channelId);
 
       const event = window.event as MouseEvent;
       if (!event || !event.shiftKey) {
@@ -1659,6 +1670,7 @@ export default function Chat(props: {
     const initialMessageId = untrack(messageId);
 
     if (previousChannelId && previousChannelId !== channelId) {
+      saveDraft(previousChannelId);
       channelState.set(previousChannelId, {
         reachedOldest: reachedOldest(),
         reachedNewest: reachedNewest(),
@@ -1688,7 +1700,10 @@ export default function Chat(props: {
     setMessageInputFocused(false);
     setMessageInputFocusTimeout(null);
     editing.clear();
-    if (messageInputRef) messageInputRef.innerText = "";
+    if (messageInputRef) {
+      messageInputRef.innerText = api.cache?.messageDrafts.get(channelId) ?? "";
+      untrack(updateSendable);
+    }
     lastFetchStartedAt = 0;
     lastHistoryRequestAt = 0;
     lastAtTop = false;
@@ -2082,6 +2097,7 @@ export default function Chat(props: {
                   document.execCommand("insertText", false, text);
                 }
                 updateSendable();
+                saveDraft(props.channelId);
               }}
               onKeyUp={(event) => {
                 const oldState = autocompleteState();
@@ -2121,6 +2137,7 @@ export default function Chat(props: {
                 void typingKeepAlive().ackTyping();
                 updateSendable();
                 handleCaretUpdate();
+                saveDraft(props.channelId);
               }}
               onFocus={() => {
                 const timeout = messageInputFocusTimeout();
